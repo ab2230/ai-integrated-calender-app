@@ -12,7 +12,7 @@ export default function MockCallModal({ appointment, onClose }: Props) {
   const [callStatus, setCallStatus] = useState<'idle' | 'connecting' | 'active' | 'ended'>('idle');
   const [transcript, setTranscript] = useState('');
   const [isListening, setIsListening] = useState(false);
-  const [isSpeaking, setIsSpeaking] = useState(false);  // NEW: Track synthesis
+  const [isSpeaking, setIsSpeaking] = useState(false);  // Track synthesis
   const [useTextInput, setUseTextInput] = useState(false);
   const [error, setError] = useState('');
 
@@ -66,7 +66,7 @@ export default function MockCallModal({ appointment, onClose }: Props) {
 
       utterance.onend = () => {
         setIsSpeaking(false);
-        // NEW: Buffer time for echo to fade
+        // Buffer time for echo to fade
         setTimeout(resolve, 500);
       };
 
@@ -119,29 +119,84 @@ export default function MockCallModal({ appointment, onClose }: Props) {
     }
   };
 
+  const callOpenRouter = async (userText: string): Promise<{ reply: string; status: 'confirmed' | 'updated' }> => {
+    const apiKey = process.env.NEXT_PUBLIC_OPENROUTER_API_KEY;
+    if (!apiKey) {
+      throw new Error('OpenRouter API key not set');
+    }
+//if you want a short answer put this as content on role:system contetnt 'You are a helpful clinic assistant. Respond briefly to confirm or update appointments. End with "confirmed" if yes, or "updated" if reschedule/no. Keep replies short for voice.',
+    try {
+      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': window.location.origin,  
+          'X-Title': 'Clinic Appointment Confirm', 
+        },
+        body: JSON.stringify({
+          model: 'nvidia/nemotron-nano-9b-v2:free',  // Free model
+          messages: [
+            {
+              role: 'system',
+              content: 'You are a helpful clinic assistant. Respond briefly to confirm or update appointments. End with "confirmed" if yes, or "updated" if reschedule/no. But answer elaborately just make sure to end with either confirmed or updated',
+            },
+            {
+              role: 'user',
+              content: `Appointment: ${appointment.patient_name} at ${new Date(appointment.appointment_time).toLocaleString()}. User said: "${userText}". Confirm or suggest update?`,
+            },
+          ],
+          max_tokens: 100,
+          temperature: 0.7,
+        }),
+      });
+
+      if (!response.ok) {
+        throw new Error(`API error: ${response.statusText}`);
+      }
+
+      const data = await response.json();
+      const aiReply = data.choices[0].message.content?.trim() || 'Sorry, I need more info.';
+      const newStatus = aiReply.toLowerCase().includes('confirmed') ? 'confirmed' : 'updated';
+
+      return { reply: aiReply, status: newStatus };
+    } catch (err) {
+      console.error('OpenRouter error:', err);
+      // Fallback to keyword logic if API fails
+      if (userText.includes('yes') || userText.includes('confirm')) {
+        return { reply: 'Great! Your appointment is confirmed. Goodbye.', status: 'confirmed' };
+      } else if (userText.includes('no') || userText.includes('reschedule')) {
+        return { reply: 'Okay, let\'s reschedule. Your appointment is now updated. Goodbye.', status: 'updated' };
+      } else {
+        throw new Error('Failed to process response');
+      }
+    }
+  };
+
   const handleAIResponse = async (userText: string) => {
     setIsListening(false);
-    recognitionRef.current?.stop();  // NEW: Stop listening immediately
+    recognitionRef.current?.stop();  // Stop listening immediately
 
-    // Simple "AI" logic: Keyword matching (mock AI)
-    if (userText.includes('yes') || userText.includes('confirm')) {
-      await speak('Great! Your appointment is confirmed. Goodbye.');
-      await updateAppointment('confirmed');
-    } else if (userText.includes('no') || userText.includes('reschedule')) {
-      await speak('Okay, let\'s reschedule. Your appointment is now updated. Goodbye.');
-      await updateAppointment('updated');
-    } else {
-      await speak('Sorry, I didn\'t catch that. Please say or type "yes" to confirm or "no" to reschedule.');
-      // NEW: Wait for speech + delay before retry listen
+    try {
+      const { reply, status } = await callOpenRouter(userText);
+      console.log('this is the replay', reply)
+      await speak(reply);
+      await updateAppointment(status);
+    } catch (err) {
+      const errorMsg = err instanceof Error ? err.message : 'Sorry, something went wrong. Please try again.';
+      await speak('Sorry, I had trouble processing that. Let\'s try again.');
+      setError(errorMsg);
+      // Retry after error
       setTimeout(() => {
         if (!useTextInput && !isSpeaking) {
           startListening();
         } else {
           setTranscript('');  // Clear for text retry
         }
-      }, 1000);  // Shorter buffer for retry
+      }, 1000);
       return;
     }
+
     setTimeout(() => setCallStatus('ended'), 3000);
   };
 
